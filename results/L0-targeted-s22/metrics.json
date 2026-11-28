@@ -1,0 +1,126 @@
+{
+ "run_id": "L0-targeted-s22",
+ "exp": "L0",
+ "arm": "targeted",
+ "seed": 22,
+ "arch": "densenet121_scratch",
+ "test_acc": 0.9171548900327562,
+ "test_auc": 0.9738870507875396,
+ "worst_slide_acc": 0.8220739505143175,
+ "slide_acc": {
+  "0": 0.9174832387828777,
+  "1": 0.9278275611528215,
+  "2": 0.8220739505143175,
+  "3": 0.9817631665031076,
+  "4": 0.9631706577750834,
+  "5": 0.9199728721600543,
+  "6": 0.9296368352788587,
+  "7": 0.9594405594405594,
+  "8": 0.8642515266545635,
+  "9": 0.8400702987697716
+ },
+ "pos_rate": 0.4824520355638746,
+ "val_acc": 0.8872,
+ "best_epoch": 1,
+ "test_acc_swa": 0.9495367337388863,
+ "test_auc_swa": 0.98748003092126,
+ "worst_slide_acc_swa": 0.8526549902696692,
+ "slide_acc_swa": {
+  "0": 0.9559051057246003,
+  "1": 0.9559215306369581,
+  "2": 0.8526549902696692,
+  "3": 0.9794733398756952,
+  "4": 0.9689299787814489,
+  "5": 0.93421498813157,
+  "6": 0.9740596627756161,
+  "7": 0.9895104895104895,
+  "8": 0.9367057270176596,
+  "9": 0.9118336262448741
+ },
+ "pos_rate_swa": 0.47496490407112774,
+ "val_acc_swa": 0.8997,
+ "val_pos_rate_swa": 0.4183,
+ "swa_updates": 13050,
+ "swa_sens": {
+  "3": {
+   "test_acc_swa": 0.9489003275620028,
+   "pos_rate_swa": 0.48447356106691625,
+   "val_acc_swa": 0.9011,
+   "swa_updates": 18270
+  },
+  "7": {
+   "test_acc_swa": 0.9490500701918577,
+   "pos_rate_swa": 0.4747028544688816,
+   "val_acc_swa": 0.8955,
+   "swa_updates": 7830
+  }
+ },
+ "swa_minutes": 1.48,
+ "y_rate": 0.5004960224613945,
+ "n_train": 334065,
+ "n_test": 53425,
+ "split": {
+  "train_hosps": [
+   2,
+   3,
+   4
+  ],
+  "val_hosps": [
+   1
+  ],
+  "test_hosps": [
+   0
+  ]
+ },
+ "minutes": 60.02,
+ "search_minutes": 0.0,
+ "final_pool": 0,
+ "arm_stats": {
+  "pool": 0
+ },
+ "target_coverage": {
+  "cov_aug": 0.218,
+  "cov_clean": 0.266,
+  "k": 5,
+  "n": 1000
+ },
+ "cfg": {
+  "arch": "densenet121_scratch",
+  "epochs": 10,
+  "batch": 128,
+  "lr": 0.0039,
+  "wd": 0.01,
+  "train_key": "loho",
+  "nesterov": false,
+  "sched": "const",
+  "ema_eval": false,
+  "views": 1,
+  "geo": false,
+  "test_each_epoch": false,
+  "swa_start": 5,
+  "swa_bn_batches": 200,
+  "tta_views": 0,
+  "swa_extra": [
+   3,
+   7
+  ]
+ },
+ "shared_cfg": {
+  "views": 2,
+  "clean_frac": 0.25,
+  "budget": 600,
+  "probe": 64,
+  "pool_k": 32,
+  "grid": [
+   16,
+   16
+  ],
+  "ema": 0.995,
+  "mc_teacher_acc": 0.6,
+  "tmin": -1.0,
+  "emitters": 5,
+  "emitter_batch": 20,
+  "pop": 20
+ },
+ "code": "bb71f297a80d"
+}

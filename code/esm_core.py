@@ -52,11 +52,22 @@ RUNS_W = [f"W-{a}-s{s}" for s in range(5) for a in ARMS_W]              # offici
 # New seeds 10-19 (independent of W). Seed-major order, so complete seed blocks finish first; ERM last (5 seeds).
 ARMS_W2 = ["cmamae", "targeted", "random13"]
 RUNS_W2 = [f"W2-{a}-s{s}" for s in range(10, 20) for a in ARMS_W2] + [f"W2-erm-s{s}" for s in range(10, 15)]
+# Round 3 (pre-registered in PREREG_W3.md, 28 Nov 2026): the W2 recipe unchanged (SWA readout), no TTA.
+#   W3  = official split, one new arm: r13gao (random13 pool + Gao's stain jitter, one family per view), seeds 10-19.
+#   L3 / L0 = leave-one-hospital-out on full data. L3 trains on hospitals 0, 1, 2 and tests hospitals 3 and 4 from
+#   the same run; L0 trains on 2, 3, 4 and tests hospital 0. (Hospitals 1 and 2 are covered by the W2 runs.)
+# Order = priority: first union seeds, then the LOHO seed blocks, then the remaining union seeds, ERM last.
+LOHO = {"L0": ((2, 3, 4), ((0, 1),)), "L3": ((0, 1, 2), ((3, 4), (4, 3)))}   # train hospitals; (test, validation) pairs
+ARMS_L = ["cmamae", "random13", "targeted", "r13gao"]
+RUNS_W3 = ([f"W3-r13gao-s{s}" for s in range(10, 15)]
+           + [f"{e}-{a}-s{s}" for s in (20, 21, 22) for a in ARMS_L for e in ("L3", "L0")]
+           + [f"W3-r13gao-s{s}" for s in range(15, 20)]
+           + [f"{e}-erm-s{s}" for s in (20, 21) for e in ("L3", "L0")])
 
 
 def run_lists():
     """Run lists by family; a worker's plan is the concatenation in the order given by --exps."""
-    return {"B": RUNS_B, "C": RUNS_C, "B2": RUNS_B2, "F": RUNS_F, "W": RUNS_W, "W2": RUNS_W2}
+    return {"B": RUNS_B, "C": RUNS_C, "B2": RUNS_B2, "F": RUNS_F, "W": RUNS_W, "W2": RUNS_W2, "W3": RUNS_W3}
 
 
 def parse_run(run_id):
@@ -65,8 +76,8 @@ def parse_run(run_id):
 
 
 def family(exp):
-    """F0..F4 (rotation folds) -> F; every other experiment name is its own family."""
-    return "F" if exp[:1] == "F" and exp[1:].isdigit() else exp
+    """F0..F4 (rotation folds) -> F; L0, L3 (leave-one-hospital-out) -> L; every other name is its own family."""
+    return exp[:1] if exp[:1] in ("F", "L") and exp[1:].isdigit() else exp
 
 
 def cfg_key(exp):
@@ -92,6 +103,14 @@ CFG = {
     "W2": dict(arch="densenet121_scratch", epochs=10, batch=128, lr=0.0039, wd=1e-2, train_key="trainfull",
                nesterov=False, sched="const", ema_eval=False, views=1, geo=False, test_each_epoch=False,
                swa_start=5, swa_bn_batches=200, tta_views=8),
+    # W3 / L = the W2 recipe unchanged; no TTA readout (it did not help in W2); two more SWA windows (epochs 3-9
+    # and 7-9) are read out as a sensitivity check only. L = leave-one-hospital-out training sets (LOHO above).
+    "W3": dict(arch="densenet121_scratch", epochs=10, batch=128, lr=0.0039, wd=1e-2, train_key="trainfull",
+               nesterov=False, sched="const", ema_eval=False, views=1, geo=False, test_each_epoch=False,
+               swa_start=5, swa_bn_batches=200, tta_views=0, swa_extra=(3, 7)),
+    "L": dict(arch="densenet121_scratch", epochs=10, batch=128, lr=0.0039, wd=1e-2, train_key="loho",
+              nesterov=False, sched="const", ema_eval=False, views=1, geo=False, test_each_epoch=False,
+              swa_start=5, swa_bn_batches=200, tta_views=0, swa_extra=(3, 7)),
     "X": dict(arch="none", epochs=0, batch=0, lr=0, wd=0, train_key="none"),       # analysis-only run
     "views": 2,            # archive views per patch per step (augmenting arms)
     "clean_frac": 0.25,    # share of views left clean
@@ -505,6 +524,15 @@ class ArmRandom(Arm):
         self.pool = G[ok] if ok.any() else self.pool
 
 
+class ArmUnion(ArmRandom):
+    """random13 plus a published per-image jitter: the pool is built exactly as in random13; in training each
+    augmented view uses one of the two families, chosen with probability 1/2 (see make_views)."""
+
+    def __init__(self, name, seed, bounds, fn):
+        super().__init__(name, seed, bounds)
+        self.mix_fn = fn
+
+
 class ArmRandK(ArmRandom):
     """Diversity dose: K random accepted genomes drawn at the first update, then frozen for the rest of training."""
 
@@ -700,6 +728,7 @@ def make_arm(name, seed, bounds):
     if name == "hedlight": return ArmFn(name, seed, bounds, lambda v: hed_tellez(v, 0.05), p=1.0)
     if name == "hedstrong": return ArmFn(name, seed, bounds, lambda v: hed_tellez(v, 0.2), p=1.0)
     if name == "random13": return ArmRandom(name, seed, bounds)
+    if name == "r13gao": return ArmUnion(name, seed, bounds, lambda v: stain_jitter_gao(v, 0.1))
     if name in R13_GROUPS:
         act = np.zeros(13, bool)
         for g in R13_GROUPS[name]:
@@ -742,6 +771,9 @@ def make_views(xb, arm, ep, rng, device, V, use_geo):
                 g = arm.pool[rng.integers(0, len(arm.pool), len(v))]
                 aug = apply_genome(v, torch.from_numpy(g).to(device))
                 keep_clean = torch.rand(len(v), device=device) < CFG["clean_frac"]
+                if getattr(arm, "mix_fn", None) is not None:     # union arm: half of the augmented views use the jitter
+                    use_fn = torch.rand(len(v), device=device) < 0.5
+                    aug = torch.where(use_fn[:, None, None, None], arm.mix_fn(v), aug)
                 v = torch.where(keep_clean[:, None, None, None], v, aug)
         views.append(v)
     return views
@@ -826,11 +858,19 @@ def run_one(run_id, data, out_root, device, smoke=False):
         cfg.update(epochs=2, batch=32)
         if cfg.get("swa_start") is not None:
             cfg.update(swa_start=1, swa_bn_batches=3)
+            if cfg.get("swa_extra"):
+                cfg["swa_extra"] = (0,)
     rng = np.random.default_rng(seed)
     bounds = data["bounds"]
+    extras = [dict(f, best=(-1, None, -1)) for f in data.get("extra", [])]   # LOHO: further held-out hospitals
     model = make_model(cfg["arch"], smoke).to(device).to(memory_format=torch.channels_last)
     ema = copy.deepcopy(model)
-    swa = torch.optim.swa_utils.AveragedModel(model) if cfg.get("swa_start") is not None else None   # W2 only
+    # SWA (W2 onwards): the primary window starts at cfg["swa_start"]; round 3 also reads out the windows in
+    # cfg["swa_extra"] as a sensitivity check. Averaging never changes the training trajectory.
+    swa_starts = [] if cfg.get("swa_start") is None else (
+        [cfg["swa_start"]] + [s for s in cfg.get("swa_extra", ()) if s != cfg["swa_start"]])
+    swas = {s: torch.optim.swa_utils.AveragedModel(model) for s in swa_starts}
+    swa = swas.get(cfg.get("swa_start"))
     opt = torch.optim.SGD(model.parameters(), lr=cfg["lr"], momentum=0.9, weight_decay=cfg["wd"],
                           nesterov=cfg.get("nesterov", True))
     n = len(tr["y"]); steps = cfg["epochs"] * math.ceil(n / cfg["batch"])
@@ -867,13 +907,19 @@ def run_one(run_id, data, out_root, device, smoke=False):
             if sched is not None:
                 sched.step()
             ema_update(ema, model, CFG["ema"])
-            if swa is not None and ep >= cfg["swa_start"]:
-                swa.update_parameters(model)                   # uniform average of every step's weights
+            for s0, sw in swas.items():
+                if ep >= s0:
+                    sw.update_parameters(model)                # uniform average of every step's weights
             tot += loss.item(); nb += 1
         pv = predict(evm, va["x"], device)
         vacc = float(((pv > 0.5) == va["y"]).mean())
         rec = {"epoch": ep, "train_loss": tot / max(nb, 1), "val_acc_ema": vacc, "sec": round(time.time() - t_start),
                "search_sec": round(search_sec), **arm.stats()}
+        for f in extras:                                        # each further test hospital has its own validation set
+            va_f = float(((predict(evm, f["val"]["x"], device) > 0.5) == f["val"]["y"]).mean())
+            rec[f"val_acc_{f['tag']}"] = va_f
+            if va_f > f["best"][0]:
+                f["best"] = (va_f, {k: v.detach().cpu().clone() for k, v in evm.state_dict().items()}, ep)
         if cfg.get("test_each_epoch"):                          # logged for analysis only; selection uses val
             pe = (predict(evm, te["x"], device) > 0.5) == te["y"]
             rec["test_acc_epoch"] = float(pe.mean())
@@ -889,24 +935,60 @@ def run_one(run_id, data, out_root, device, smoke=False):
         cov = target_coverage(arm, data, device, seed=seed)
     except Exception as e:                                       # analysis extra: never fail a run for it
         cov = {"error": str(e)[:200]}
+    acc_of = lambda p, d: float(((p > 0.5) == d["y"]).mean())
+    ext_out, ext_preds = {}, {}
+    for f in extras:                                             # LOHO: second test hospital, its own val-selected checkpoint
+        evm.load_state_dict(f["best"][1])
+        pf = predict(evm, f["test"]["x"], device)
+        ext_out[f["tag"]] = {"test_hosp": f["test_hosp"], "val_hosp": f["val_hosp"], "val_acc": f["best"][0],
+                             "best_epoch": f["best"][2], "n_test": int(len(pf)),
+                             "y_rate": float(f["test"]["y"].mean()), **readout("", pf, f["test"])}
+        ext_preds.update({f"prob_{f['tag']}": pf.astype(np.float16), f"y_{f['tag']}": f["test"]["y"].astype(np.int8),
+                          f"slide_{f['tag']}": f["test"]["slide"].astype(np.int16)})
     extra = {}
-    if swa is not None:                                          # W2: SWA readout, then SWA + own-augmentation TTA
+    if swa is not None:                                          # SWA readout (W2 also: SWA + own-augmentation TTA)
         t_swa = time.time()
         net = swa.module
         recompute_bn(net, tr, arm, rng, device, cfg, cfg["swa_bn_batches"])
         ps = predict(net, te["x"], device)
         pvs = predict(net, va["x"], device)
         extra.update(readout("swa", ps, te))
-        extra.update(val_acc_swa=float(((pvs > 0.5) == va["y"]).mean()), swa_updates=int(swa.n_averaged.item()))
-        ptt = predict_tta(net, te["x"], device, arm, cfg["tta_views"], seed) if arm.kind != "none" else ps
-        extra.update(readout("swa_tta", ptt, te))
+        extra.update(val_acc_swa=acc_of(pvs, va), val_pos_rate_swa=float((pvs > 0.5).mean()),
+                     swa_updates=int(swa.n_averaged.item()))
+        save = {"prob_swa": ps.astype(np.float16)}
+        if cfg.get("tta_views", 0) > 1:                          # W2 only (dropped in round 3)
+            ptt = predict_tta(net, te["x"], device, arm, cfg["tta_views"], seed) if arm.kind != "none" else ps
+            extra.update(readout("swa_tta", ptt, te))
+            save["prob_swa_tta"] = ptt.astype(np.float16)
+        for f in extras:
+            pf = predict(net, f["test"]["x"], device)
+            ext_out[f["tag"]].update(readout("swa", pf, f["test"]))
+            ext_out[f["tag"]]["val_acc_swa"] = acc_of(predict(net, f["val"]["x"], device), f["val"])
+            ext_preds[f"prob_swa_{f['tag']}"] = pf.astype(np.float16)
+        sens = {}
+        for s0, sw in swas.items():                              # other averaging windows: sensitivity check only
+            if sw is swa:
+                continue
+            recompute_bn(sw.module, tr, arm, rng, device, cfg, cfg["swa_bn_batches"])
+            p2 = predict(sw.module, te["x"], device)
+            sens[str(s0)] = {"test_acc_swa": acc_of(p2, te), "pos_rate_swa": float((p2 > 0.5).mean()),
+                             "val_acc_swa": acc_of(predict(sw.module, va["x"], device), va),
+                             "swa_updates": int(sw.n_averaged.item())}
+            for f in extras:
+                pf = predict(sw.module, f["test"]["x"], device)
+                sens[str(s0)][f["tag"]] = {"test_acc_swa": acc_of(pf, f["test"]), "pos_rate_swa": float((pf > 0.5).mean())}
+        if sens:
+            extra["swa_sens"] = sens
         extra["swa_minutes"] = round((time.time() - t_swa) / 60, 2)
-        np.savez_compressed(os.path.join(out, "preds_test_swa.npz"), prob_swa=ps.astype(np.float16),
-                            prob_swa_tta=ptt.astype(np.float16))
+        np.savez_compressed(os.path.join(out, "preds_test_swa.npz"), **save)
         torch.save({k: (v.half() if v.is_floating_point() else v) for k, v in net.state_dict().items()},
                    os.path.join(out, "model_swa_fp16.pt"))
+    if ext_out:
+        extra["extra_tests"] = ext_out
+        np.savez_compressed(os.path.join(out, "preds_extra.npz"), **ext_preds)
     metrics = {"run_id": run_id, "exp": exp, "arm": arm_name, "seed": seed, "arch": cfg["arch"],
                **std, "val_acc": best[0], "best_epoch": best[2], **extra,
+               "y_rate": float(te["y"].mean()), "n_train": int(n), "n_test": int(len(te["y"])), "split": data.get("info"),
                "minutes": round((time.time() - t_start) / 60, 2), "search_minutes": round(search_sec / 60, 2),
                "final_pool": int(len(arm.pool)), "arm_stats": arm.stats(), "target_coverage": cov, "cfg": cfg,
                "shared_cfg": {k: v for k, v in CFG.items() if not isinstance(v, dict)}, "code": LOADED_HASH}
@@ -917,7 +999,9 @@ def run_one(run_id, data, out_root, device, smoke=False):
                os.path.join(out, "model_ema_fp16.pt"))      # weights: GitHub Release + local output, not git
     json.dump(metrics, open(os.path.join(out, "metrics.json"), "w"), indent=1)
     print("DONE", run_id, "test_acc=%.4f val_acc=%.4f" % (acc, best[0]),
-          ("swa=%.4f swa_tta=%.4f" % (extra["test_acc_swa"], extra["test_acc_swa_tta"])) if extra else "", flush=True)
+          ("swa=%.4f" % extra["test_acc_swa"]) if "test_acc_swa" in extra else "",
+          " ".join(f"{t}: {o['test_acc']:.4f} swa {o.get('test_acc_swa', float('nan')):.4f}" for t, o in ext_out.items()),
+          flush=True)
 
 
 def warm(x, step=1 << 28):                                                               # GLUE
@@ -984,7 +1068,70 @@ class Rows:                                                                     
         return self.base[self.idx[s]]
 
 
+class Cat:                                                                                       # GLUE
+    """Lazy concatenation of row subsets of several memory-mapped arrays (LOHO training sets stay on disk)."""
+
+    def __init__(self, parts):                                   # parts: [(base array, row indices), ...]
+        self.parts = [(b, np.asarray(i)) for b, i in parts]
+        self.off = np.cumsum([0] + [len(i) for _, i in self.parts])
+        self.shape = (int(self.off[-1]),) + tuple(self.parts[0][0].shape[1:])
+        self.nbytes = int(np.prod(self.shape))
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, s):
+        idx = np.arange(len(self))[s] if isinstance(s, slice) else np.asarray(s)
+        out = np.empty((len(idx),) + self.shape[1:], np.uint8)
+        which = np.searchsorted(self.off, idx, side="right") - 1
+        for k, (b, rows) in enumerate(self.parts):
+            m = which == k
+            if m.any():
+                out[m] = b[rows[idx[m] - self.off[k]]]
+        return out
+
+
 HOME = {0: "trainfull", 3: "trainfull", 4: "trainfull", 1: "valfull", 2: "test"}   # prepared file holding each hospital
+
+
+def load_loho(data_dir, exp, n_val=10000):                                                    # GLUE
+    """Leave-one-hospital-out on full data (round 3). Training = every prepared patch of LOHO[exp]'s training
+    hospitals (lazy, on disk). Each (test, validation) pair: test = every prepared patch of the test hospital;
+    validation = 10k patches of the validation hospital (hospital 1: the prepared subset used by W and W2;
+    others: a fixed random draw). The first pair is the run's main readout, further pairs are extra readouts."""
+    src = {k: load_split(data_dir, k) for k in ("trainfull", "valfull", "test")}
+    for s in src.values():
+        warm(s["x"])
+    trs, pairs = LOHO[exp]
+
+    def rows(h):
+        s = src[HOME[h]]
+        return s, np.where(s["hosp"] == h)[0]
+
+    parts = [rows(h) for h in trs]
+    tr = {k: np.concatenate([s[k][i] for s, i in parts]) for k in ("y", "hosp", "slide")}
+    tr["x"] = Cat([(s["x"], i) for s, i in parts])
+
+    def val_of(h):
+        if h == 1:
+            s = load_split(data_dir, "val")
+            return dict(x=np.array(s["x"]), y=s["y"], hosp=s["hosp"], slide=s["slide"])
+        s, i = rows(h)
+        i = np.sort(np.random.default_rng(1000 + h).choice(i, min(n_val, len(i)), replace=False))
+        return dict(x=np.asarray(s["x"][i]), y=s["y"][i], hosp=s["hosp"][i], slide=s["slide"][i])
+
+    def test_of(h):
+        s, i = rows(h)
+        return dict(x=Rows(s["x"], i), y=s["y"][i], hosp=s["hosp"][i], slide=s["slide"][i])
+
+    (t0, v0), rest = pairs[0], pairs[1:]
+    va, te = val_of(v0), test_of(t0)
+    extra = [dict(tag=f"h{t}", test_hosp=t, val_hosp=v, val=val_of(v), test=test_of(t)) for t, v in rest]
+    print(f"{exp}: train {len(tr['y'])} from hospitals {trs} (tumour {tr['y'].mean():.3f}); test hospital {t0} "
+          f"n={len(te['y'])} (tumour {te['y'].mean():.3f}), val hospital {v0} n={len(va['y'])}; "
+          + "; ".join(f"extra test hospital {f['test_hosp']} n={len(f['test']['y'])} "
+                      f"(tumour {f['test']['y'].mean():.3f}), val hospital {f['val_hosp']}" for f in extra), flush=True)
+    return tr, va, te, extra
 
 
 def load_fold(data_dir, t, n_per_hosp=10000, n_val=10000):                                   # GLUE
@@ -1063,10 +1210,15 @@ def run_scan(run_id, data_dir, out_root, device, n=2000):                       
 
 
 def load_all(data_dir, exp, device, smoke=False):
+    extra = []
     if data_dir is None:                                         # synthetic smoke data (no files)
         tr, va, te = smoke_data()
+        if family(exp) == "L":                                   # stand-in for the second test hospital of a LOHO run
+            extra = [dict(tag="h9", test_hosp=9, val_hosp=8, val=va, test=te)]
     elif family(exp) == "F":
         tr, va, te = load_fold(data_dir, int(exp[1:]))
+    elif family(exp) == "L":
+        tr, va, te, extra = load_loho(data_dir, exp)
     else:
         key = CFG[cfg_key(exp)]["train_key"]
         tr = load_split(data_dir, key); va = load_split(data_dir, "val"); te = load_split(data_dir, "test")
@@ -1074,7 +1226,9 @@ def load_all(data_dir, exp, device, smoke=False):
             warm(s["x"])
         if tr["x"].nbytes < 2e9:
             tr["x"] = np.array(tr["x"])                       # small sets: a real copy into RAM
-    return {"train": tr, "val": va, "test": te,
+    info = {"train_hosps": np.unique(tr["hosp"]).tolist(), "val_hosps": np.unique(va["hosp"]).tolist(),
+            "test_hosps": np.unique(te["hosp"]).tolist()}
+    return {"train": tr, "val": va, "test": te, "extra": extra, "info": info,
             "bounds": realism_bounds(tr["x"], device, widen=3.0 if smoke else 0.25)}
 
 
@@ -1083,8 +1237,8 @@ def load_all(data_dir, exp, device, smoke=False):
 # Sources: git CLI docs (clone/commit/push/pull --rebase); GitHub REST API "Releases"
 # (https://docs.github.com/en/rest/releases): get release by tag, upload/delete release asset.
 # ----------------------------------------------------------------------------------------------
-RESULT_FILES = ("metrics.json", "log.jsonl", "preds_test.npz", "preds_test_swa.npz", "pool_final.npy")
-STALE_MIN = {"B": 40, "C": 240, "B2": 40, "F": 40, "W": 180, "W2": 120, "X": 30}   # claim age (min) before takeover
+RESULT_FILES = ("metrics.json", "log.jsonl", "preds_test.npz", "preds_test_swa.npz", "preds_extra.npz", "pool_final.npy")
+STALE_MIN = {"B": 40, "C": 240, "B2": 40, "F": 40, "W": 180, "W2": 120, "W3": 120, "L": 150, "X": 30}   # claim age (min) before takeover
 
 
 def stale_min(exp):
@@ -1346,7 +1500,7 @@ def selftest():
     for fam, runs in run_lists().items():
         for r in runs:
             exp, arm, s = parse_run(r)
-            assert family(exp) in (fam, "X"), (r, fam)
+            assert family(exp) in (fam, "X") or (fam == "W3" and exp in LOHO), (r, fam)
             assert "train_key" in CFG[cfg_key(exp)], r
             if arm != "scan":
                 make_arm(arm, s, (np.zeros(4), np.ones(4)))
